@@ -126,6 +126,21 @@ void clt_mdct_clear(mdct_lookup *l, int arch)
 
 /* Forward MDCT trashes the input array */
 #ifndef OVERRIDE_clt_mdct_forward
+static OPUS_INLINE void mdct_store_folded(kiss_fft_scalar *pair,
+      kiss_fft_scalar re, kiss_fft_scalar im, const kiss_twiddle_scalar *trig, celt_coef scale)
+{
+#if !defined(FIXED_POINT) && !defined(ENABLE_PFA) && !defined(ENABLE_QEXT)
+   /* Rotate while the folded samples are still in contiguous order. */
+   pair[0] = S_MUL2(S_MUL(re,trig[1]) - S_MUL(im,trig[0]), scale);
+   pair[1] = S_MUL2(S_MUL(im,trig[1]) + S_MUL(re,trig[0]), scale);
+#else
+   (void)trig;
+   (void)scale;
+   pair[0] = re;
+   pair[1] = im;
+#endif
+}
+
 void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scalar * OPUS_RESTRICT out,
       const celt_coef *window, int overlap, int shift, int stride, int arch)
 {
@@ -171,8 +186,10 @@ void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scal
       for(i=0;i<((overlap+3)>>2);i++)
       {
          /* Real part arranged as -d-cR, Imag part arranged as -b+aR*/
-         *yp++ = S_MUL(xp1[N2], *wp2) + S_MUL(*xp2, *wp1);
-         *yp++ = S_MUL(*xp1, *wp1)    - S_MUL(xp2[-N2], *wp2);
+         kiss_fft_scalar re = S_MUL(xp1[N2], *wp2) + S_MUL(*xp2, *wp1);
+         kiss_fft_scalar im = S_MUL(*xp1, *wp1) - S_MUL(xp2[-N2], *wp2);
+         mdct_store_folded(yp, re, im, &trig[2*i], scale);
+         yp+=2;
          xp1+=2;
          xp2-=2;
          wp1+=2;
@@ -183,22 +200,33 @@ void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scal
       for(;i<N4-((overlap+3)>>2);i++)
       {
          /* Real part arranged as a-bR, Imag part arranged as -c-dR */
-         *yp++ = *xp2;
-         *yp++ = *xp1;
+         mdct_store_folded(yp, *xp2, *xp1, &trig[2*i], scale);
+         yp+=2;
          xp1+=2;
          xp2-=2;
       }
       for(;i<N4;i++)
       {
          /* Real part arranged as a-bR, Imag part arranged as -c-dR */
-         *yp++ =  -S_MUL(xp1[-N2], *wp1) + S_MUL(*xp2, *wp2);
-         *yp++ = S_MUL(*xp1, *wp2)     + S_MUL(xp2[N2], *wp1);
+         kiss_fft_scalar re = -S_MUL(xp1[-N2], *wp1) + S_MUL(*xp2, *wp2);
+         kiss_fft_scalar im = S_MUL(*xp1, *wp2) + S_MUL(xp2[N2], *wp1);
+         mdct_store_folded(yp, re, im, &trig[2*i], scale);
+         yp+=2;
          xp1+=2;
          xp2-=2;
          wp1+=2;
          wp2-=2;
       }
    }
+#if !defined(FIXED_POINT) && !defined(ENABLE_PFA) && !defined(ENABLE_QEXT)
+   /* Only the bit-reversal remains after the fused folding and rotation. */
+   for (i=0;i<N4;i++)
+   {
+      int index = st->bitrev[i];
+      f2[index].r = f[2*i];
+      f2[index].i = f[2*i+1];
+   }
+#else
    /* Pre-rotation */
    {
       kiss_fft_scalar * OPUS_RESTRICT yp = f;
@@ -239,6 +267,8 @@ void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scal
       headroom = IMAX(0, IMIN(scale_shift, 28-celt_ilog2(maxval)));
 #endif
    }
+
+#endif
 
    /* N/4 complex FFT, does not downscale anymore */
 #if defined(ENABLE_PFA)
