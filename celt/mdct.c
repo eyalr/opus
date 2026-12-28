@@ -126,10 +126,16 @@ void clt_mdct_clear(mdct_lookup *l, int arch)
 
 /* Forward MDCT trashes the input array */
 #ifndef OVERRIDE_clt_mdct_forward
+/* The fold and the FFT input pass must agree on which one rotates the
+   samples so that each pair is pre-rotated exactly once. */
+#if !defined(FIXED_POINT) && !defined(ENABLE_PFA) && !defined(ENABLE_QEXT)
+#define MDCT_FUSE_FOLD_AND_ROTATE
+#endif
+
 static OPUS_INLINE void mdct_store_folded(kiss_fft_scalar *pair,
       kiss_fft_scalar re, kiss_fft_scalar im, const kiss_twiddle_scalar *trig, celt_coef scale)
 {
-#if !defined(FIXED_POINT) && !defined(ENABLE_PFA) && !defined(ENABLE_QEXT)
+#ifdef MDCT_FUSE_FOLD_AND_ROTATE
    /* Rotate while the folded samples are still in contiguous order. */
    pair[0] = S_MUL2(S_MUL(re,trig[1]) - S_MUL(im,trig[0]), scale);
    pair[1] = S_MUL2(S_MUL(im,trig[1]) + S_MUL(re,trig[0]), scale);
@@ -218,7 +224,7 @@ void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scal
          wp2-=2;
       }
    }
-#if !defined(FIXED_POINT) && !defined(ENABLE_PFA) && !defined(ENABLE_QEXT)
+#ifdef MDCT_FUSE_FOLD_AND_ROTATE
    /* Only the bit-reversal remains after the fused folding and rotation. */
    for (i=0;i<N4;i++)
    {
