@@ -48,6 +48,67 @@
 #define MAX_PACKET (1500)
 #define MAX_FRAME_SAMP (5760)
 
+static void test_mono_to_stereo(void)
+{
+   enum { N = 960, OVERLAP = 120 };
+   OpusEncoder *enc;
+   OpusDecoder *dec, *fresh;
+   opus_int16 input[2*N], output[2*N], fresh_output[2*N];
+   unsigned char packet[MAX_PACKET];
+   int error, frame, i, bytes;
+   int overlap_differs = 0;
+
+   enc = opus_encoder_create(48000, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);
+   if(error != OPUS_OK || enc == NULL)test_failed();
+   dec = opus_decoder_create(48000, 2, &error);
+   if(error != OPUS_OK || dec == NULL)test_failed();
+   fresh = opus_decoder_create(48000, 2, &error);
+   if(error != OPUS_OK || fresh == NULL)test_failed();
+   if(opus_encoder_ctl(enc, OPUS_SET_BITRATE(128000)) != OPUS_OK ||
+      opus_encoder_ctl(enc, OPUS_SET_PREDICTION_DISABLED(1)) != OPUS_OK ||
+      opus_encoder_ctl(enc, OPUS_SET_FORCE_CHANNELS(2)) != OPUS_OK)test_failed();
+
+   /* Give the two decoder channels deliberately different overlap histories. */
+   for(i=0;i<N;i++)
+   {
+      input[2*i] = i%60 < 30 ? 8000 : -8000;
+      input[2*i+1] = -input[2*i];
+   }
+   for(frame=0;frame<4;frame++)
+   {
+      bytes = opus_encode(enc, input, N, packet, sizeof(packet));
+      if(bytes < 1 || opus_packet_get_nb_channels(packet) != 2 ||
+         opus_decode(dec, packet, bytes, output, N, 0) != N)test_failed();
+   }
+
+   if(opus_encoder_ctl(enc, OPUS_SET_FORCE_CHANNELS(1)) != OPUS_OK)test_failed();
+   for(i=0;i<N;i++)
+      input[2*i+1] = input[2*i];
+   bytes = opus_encode(enc, input, N, packet, sizeof(packet));
+   if(bytes < 1 || opus_packet_get_nb_channels(packet) != 1 ||
+      opus_decode(dec, packet, bytes, output, N, 0) != N ||
+      opus_decode(fresh, packet, bytes, fresh_output, N, 0) != N)test_failed();
+
+   /* The fresh decoder has equal histories. In the primed decoder an
+      unequal overlap contributes more than the residual de-emphasis from
+      the preceding stereo frame. There is no pitch postfilter here. */
+   for(i=0;i<N;i++)
+      if(fresh_output[2*i] != fresh_output[2*i+1])test_failed();
+   for(i=1;i<OVERLAP;i++)
+   {
+      int difference = output[2*i] - output[2*i+1];
+      int previous = output[2*i-2] - output[2*i-1];
+      if(abs(100*difference - 85*previous) > 500)
+         overlap_differs = 1;
+   }
+   if(!overlap_differs)test_failed();
+
+   opus_decoder_destroy(fresh);
+   opus_decoder_destroy(dec);
+   opus_encoder_destroy(enc);
+   fprintf(stdout,"  Stereo to mono packet transition preserves channel overlap.\n");
+}
+
 int test_decoder_code0(int no_fuzz)
 {
    static const opus_int32 fsv[5]={48000,24000,16000,12000,8000};
@@ -472,6 +533,7 @@ int main(int _argc, char **_argv)
    /*Setting TEST_OPUS_NOFUZZ tells the tool not to send garbage data
      into the decoders. This is helpful because garbage data
      may cause the decoders to clip, which angers CLANG IOC.*/
+   test_mono_to_stereo();
    test_decoder_code0(getenv("TEST_OPUS_NOFUZZ")!=NULL);
 #ifndef DISABLE_FLOAT_API
    test_soft_clip();

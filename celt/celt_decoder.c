@@ -470,8 +470,7 @@ void celt_synthesis(const CELTMode *mode, celt_norm *X, celt_sig * out_syn[],
 
    if (CC==2&&C==1)
    {
-      /* Copying a mono streams to two channels */
-      celt_sig *freq2;
+      /* Expand a mono stream to two channels. */
       denormalise_bands(mode, X, freq, oldBandE, start, effEnd, M,
             downsample, silence);
 #ifdef ENABLE_QEXT
@@ -479,13 +478,23 @@ void celt_synthesis(const CELTMode *mode, celt_norm *X, celt_sig * out_syn[],
          denormalise_bands(qext_mode, X, freq, qext_bandLogE, 0, qext_end, M,
                         downsample, silence);
 #endif
-      /* Store a temporary copy in the output buffer because the IMDCT destroys its input. */
-      freq2 = out_syn[1]+overlap/2;
-      OPUS_COPY(freq2, freq, N);
-      for (b=0;b<B;b++)
-         clt_mdct_backward(&mode->mdct, &freq2[b], out_syn[0]+NB*b, mode->window, overlap, shift, B, arch);
-      for (b=0;b<B;b++)
-         clt_mdct_backward(&mode->mdct, &freq[b], out_syn[1]+NB*b, mode->window, overlap, shift, B, arch);
+      /* Each IMDCT reads overlap/2 prior samples and writes NB+overlap/2
+         samples. Equal initial histories give equal output through all B
+         blocks, including the history for the next frame. */
+      if (memcmp(out_syn[0], out_syn[1], (overlap/2)*sizeof(celt_sig)) == 0)
+      {
+         for (b=0;b<B;b++)
+            clt_mdct_backward(&mode->mdct, &freq[b], out_syn[0]+NB*b, mode->window, overlap, shift, B, arch);
+         OPUS_COPY(out_syn[1], out_syn[0], N+overlap/2);
+      } else {
+         /* With different histories, keep a second copy of the IMDCT input. */
+         celt_sig *freq2 = out_syn[1]+overlap/2;
+         OPUS_COPY(freq2, freq, N);
+         for (b=0;b<B;b++)
+            clt_mdct_backward(&mode->mdct, &freq2[b], out_syn[0]+NB*b, mode->window, overlap, shift, B, arch);
+         for (b=0;b<B;b++)
+            clt_mdct_backward(&mode->mdct, &freq[b], out_syn[1]+NB*b, mode->window, overlap, shift, B, arch);
+      }
    } else if (CC==1&&C==2)
    {
       /* Downmixing a stereo stream to mono */
