@@ -57,6 +57,16 @@
 #include "mips/mdct_mipsr1.h"
 #endif
 
+#if !defined(FIXED_POINT) && !defined(ENABLE_PFA) && !defined(ENABLE_QEXT)
+#if defined(OPUS_X86_PRESUME_SSE2)
+#include <emmintrin.h>
+#define MDCT_SIMD_SSE2
+#elif defined(OPUS_ARM_PRESUME_NEON_INTR) && defined(__aarch64__)
+#include <arm_neon.h>
+#define MDCT_SIMD_NEON
+#endif
+#endif
+
 #ifndef M_PI
 #define M_PI 3.141592653
 #endif
@@ -130,13 +140,15 @@ void clt_mdct_clear(mdct_lookup *l, int arch)
    samples so that each pair is pre-rotated exactly once. */
 #if !defined(FIXED_POINT) && !defined(ENABLE_PFA) && !defined(ENABLE_QEXT)
 #define MDCT_FUSE_FOLD_AND_ROTATE
+#if defined(MDCT_SIMD_SSE2) || defined(MDCT_SIMD_NEON)
+#define MDCT_SIMD
+#endif
 #endif
 
 static OPUS_INLINE void mdct_store_folded(kiss_fft_scalar *pair,
       kiss_fft_scalar re, kiss_fft_scalar im, const kiss_twiddle_scalar *trig, celt_coef scale)
 {
 #ifdef MDCT_FUSE_FOLD_AND_ROTATE
-   /* Rotate while the folded samples are still in contiguous order. */
    pair[0] = S_MUL2(S_MUL(re,trig[1]) - S_MUL(im,trig[0]), scale);
    pair[1] = S_MUL2(S_MUL(im,trig[1]) + S_MUL(re,trig[0]), scale);
 #else
@@ -147,12 +159,124 @@ static OPUS_INLINE void mdct_store_folded(kiss_fft_scalar *pair,
 #endif
 }
 
+#ifdef MDCT_SIMD
+static OPUS_INLINE void mdct_store_rotated(kiss_fft_cpx *pair,
+      kiss_fft_scalar re, kiss_fft_scalar im, const kiss_twiddle_scalar *trig, celt_coef scale)
+{
+   kiss_fft_scalar rotated[2];
+   mdct_store_folded(rotated, re, im, trig, scale);
+   memcpy(pair, rotated, sizeof(rotated));
+}
+#define MDCT_STORE_FOLDED(re, im) mdct_store_rotated(f2+bitrev[i], (re), (im), trig+2*i, scale)
+#else
+#define MDCT_STORE_FOLDED(re, im) mdct_store_folded(f+2*i, (re), (im), trig+2*i, scale)
+#endif
+
+#if defined(MDCT_SIMD_SSE2)
+typedef __m128 mdct_vec4;
+#define MDCT_ADD4 _mm_add_ps
+#define MDCT_SUB4 _mm_sub_ps
+#define MDCT_MUL4 _mm_mul_ps
+#define MDCT_SPLAT4 _mm_set1_ps
+
+static OPUS_INLINE void mdct_load_pairs4(const float *p, mdct_vec4 *even, mdct_vec4 *odd)
+{
+   mdct_vec4 a = _mm_loadu_ps(p);
+   mdct_vec4 b = _mm_loadu_ps(p+4);
+   *even = _mm_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0));
+   *odd = _mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1));
+}
+
+static OPUS_INLINE mdct_vec4 mdct_reverse4(mdct_vec4 v)
+{
+   return _mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 1, 2, 3));
+}
+
+static OPUS_INLINE void mdct_store_pairs4(float *p, mdct_vec4 even, mdct_vec4 odd)
+{
+   _mm_storeu_ps(p, _mm_unpacklo_ps(even, odd));
+   _mm_storeu_ps(p+4, _mm_unpackhi_ps(even, odd));
+}
+#elif defined(MDCT_SIMD_NEON)
+typedef float32x4_t mdct_vec4;
+#define MDCT_ADD4 vaddq_f32
+#define MDCT_SUB4 vsubq_f32
+#define MDCT_MUL4 vmulq_f32
+#define MDCT_SPLAT4 vdupq_n_f32
+
+static OPUS_INLINE void mdct_load_pairs4(const float *p, mdct_vec4 *even, mdct_vec4 *odd)
+{
+   float32x4x2_t v = vld2q_f32(p);
+   *even = v.val[0];
+   *odd = v.val[1];
+}
+
+static OPUS_INLINE mdct_vec4 mdct_reverse4(mdct_vec4 v)
+{
+   v = vrev64q_f32(v);
+   return vextq_f32(v, v, 2);
+}
+
+static OPUS_INLINE void mdct_store_pairs4(float *p, mdct_vec4 even, mdct_vec4 odd)
+{
+   float32x4x2_t v;
+   v.val[0] = even;
+   v.val[1] = odd;
+   vst2q_f32(p, v);
+}
+#endif
+
+#ifdef MDCT_SIMD
+/* Read every other sample in the direction of the folding pointers. */
+static OPUS_INLINE mdct_vec4 mdct_load_forward4(const float *p)
+{
+   mdct_vec4 even, odd;
+   mdct_load_pairs4(p, &even, &odd);
+   return even;
+}
+
+static OPUS_INLINE mdct_vec4 mdct_load_backward4(const float *p)
+{
+   mdct_vec4 even, odd;
+   mdct_load_pairs4(p-7, &even, &odd);
+   return mdct_reverse4(odd);
+}
+
+static OPUS_INLINE void mdct_pre_rotate4(kiss_fft_cpx *f2, const opus_int16 *bitrev,
+      mdct_vec4 re, mdct_vec4 im, const float *trig, mdct_vec4 scale)
+{
+   mdct_vec4 tsin, tcos, yr, yi;
+   float pairs[8];
+   int j;
+   mdct_load_pairs4(trig, &tsin, &tcos);
+   yr = MDCT_MUL4(scale, MDCT_SUB4(MDCT_MUL4(re, tcos), MDCT_MUL4(im, tsin)));
+   yi = MDCT_MUL4(scale, MDCT_ADD4(MDCT_MUL4(im, tcos), MDCT_MUL4(re, tsin)));
+   mdct_store_pairs4(pairs, yr, yi);
+   for (j=0;j<4;j++)
+      memcpy(&f2[bitrev[j]], &pairs[2*j], 2*sizeof(*pairs));
+}
+
+static OPUS_INLINE void mdct_post_rotate4(const kiss_fft_cpx *x, const float *trig,
+      mdct_vec4 *even, mdct_vec4 *odd)
+{
+   mdct_vec4 re, im, tsin, tcos;
+   float pairs[8];
+   memcpy(pairs, x, sizeof(pairs));
+   mdct_load_pairs4(pairs, &re, &im);
+   mdct_load_pairs4(trig, &tsin, &tcos);
+   *even = MDCT_SUB4(MDCT_MUL4(im, tsin), MDCT_MUL4(re, tcos));
+   *odd = MDCT_ADD4(MDCT_MUL4(re, tsin), MDCT_MUL4(im, tcos));
+}
+#endif
+
 void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scalar * OPUS_RESTRICT out,
       const celt_coef *window, int overlap, int shift, int stride, int arch)
 {
    int i;
    int N, N2, N4;
+#ifndef MDCT_SIMD
    VARDECL(kiss_fft_scalar, f);
+#endif
    VARDECL(kiss_fft_cpx, f2);
    const kiss_fft_state *st = l->kfft[shift];
    const kiss_twiddle_scalar *trig;
@@ -177,25 +301,48 @@ void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scal
    N2 = N>>1;
    N4 = N>>2;
 
+#ifndef MDCT_SIMD
    ALLOC(f, N2, kiss_fft_scalar);
+#endif
    ALLOC(f2, N4, kiss_fft_cpx);
 
    /* Consider the input to be composed of four blocks: [a, b, c, d] */
-   /* Window, shuffle, fold */
+   /* Window, shuffle, fold. The SIMD path also rotates and scatters the
+      folded pairs into FFT order, using just one scratch buffer. */
    {
       /* Temp pointers to make it really clear to the compiler what we're doing */
       const kiss_fft_scalar * OPUS_RESTRICT xp1 = in+(overlap>>1);
       const kiss_fft_scalar * OPUS_RESTRICT xp2 = in+N2-1+(overlap>>1);
-      kiss_fft_scalar * OPUS_RESTRICT yp = f;
       const celt_coef * OPUS_RESTRICT wp1 = window+(overlap>>1);
       const celt_coef * OPUS_RESTRICT wp2 = window+(overlap>>1)-1;
-      for(i=0;i<((overlap+3)>>2);i++)
+      const int edge = (overlap+3)>>2;
+#ifdef MDCT_SIMD
+      const opus_int16 *bitrev = st->bitrev;
+      mdct_vec4 scale4 = MDCT_SPLAT4(scale);
+#endif
+      i = 0;
+#ifdef MDCT_SIMD
+      for (;i+4<=edge;i+=4)
+      {
+         mdct_vec4 w1 = mdct_load_forward4(wp1);
+         mdct_vec4 w2 = mdct_load_backward4(wp2);
+         mdct_vec4 re = MDCT_ADD4(MDCT_MUL4(mdct_load_forward4(xp1+N2), w2),
+               MDCT_MUL4(mdct_load_backward4(xp2), w1));
+         mdct_vec4 im = MDCT_SUB4(MDCT_MUL4(mdct_load_forward4(xp1), w1),
+               MDCT_MUL4(mdct_load_backward4(xp2-N2), w2));
+         mdct_pre_rotate4(f2, bitrev+i, re, im, trig+2*i, scale4);
+         xp1+=8;
+         xp2-=8;
+         wp1+=8;
+         wp2-=8;
+      }
+#endif
+      for(;i<edge;i++)
       {
          /* Real part arranged as -d-cR, Imag part arranged as -b+aR*/
          kiss_fft_scalar re = S_MUL(xp1[N2], *wp2) + S_MUL(*xp2, *wp1);
          kiss_fft_scalar im = S_MUL(*xp1, *wp1) - S_MUL(xp2[-N2], *wp2);
-         mdct_store_folded(yp, re, im, &trig[2*i], scale);
-         yp+=2;
+         MDCT_STORE_FOLDED(re, im);
          xp1+=2;
          xp2-=2;
          wp1+=2;
@@ -203,29 +350,54 @@ void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scal
       }
       wp1 = window;
       wp2 = window+overlap-1;
-      for(;i<N4-((overlap+3)>>2);i++)
+#ifdef MDCT_SIMD
+      for(;i+4<=N4-edge;i+=4)
+      {
+         mdct_vec4 re = mdct_load_backward4(xp2);
+         mdct_vec4 im = mdct_load_forward4(xp1);
+         mdct_pre_rotate4(f2, bitrev+i, re, im, trig+2*i, scale4);
+         xp1+=8;
+         xp2-=8;
+      }
+#endif
+      for(;i<N4-edge;i++)
       {
          /* Real part arranged as a-bR, Imag part arranged as -c-dR */
-         mdct_store_folded(yp, *xp2, *xp1, &trig[2*i], scale);
-         yp+=2;
+         MDCT_STORE_FOLDED(*xp2, *xp1);
          xp1+=2;
          xp2-=2;
       }
+#ifdef MDCT_SIMD
+      for (;i+4<=N4;i+=4)
+      {
+         mdct_vec4 w1 = mdct_load_forward4(wp1);
+         mdct_vec4 w2 = mdct_load_backward4(wp2);
+         mdct_vec4 re = MDCT_SUB4(MDCT_MUL4(mdct_load_backward4(xp2), w2),
+               MDCT_MUL4(mdct_load_forward4(xp1-N2), w1));
+         mdct_vec4 im = MDCT_ADD4(MDCT_MUL4(mdct_load_forward4(xp1), w2),
+               MDCT_MUL4(mdct_load_backward4(xp2+N2), w1));
+         mdct_pre_rotate4(f2, bitrev+i, re, im, trig+2*i, scale4);
+         xp1+=8;
+         xp2-=8;
+         wp1+=8;
+         wp2-=8;
+      }
+#endif
       for(;i<N4;i++)
       {
          /* Real part arranged as a-bR, Imag part arranged as -c-dR */
          kiss_fft_scalar re = -S_MUL(xp1[-N2], *wp1) + S_MUL(*xp2, *wp2);
          kiss_fft_scalar im = S_MUL(*xp1, *wp2) + S_MUL(xp2[N2], *wp1);
-         mdct_store_folded(yp, re, im, &trig[2*i], scale);
-         yp+=2;
+         MDCT_STORE_FOLDED(re, im);
          xp1+=2;
          xp2-=2;
          wp1+=2;
          wp2-=2;
       }
    }
+
+#ifndef MDCT_SIMD
 #ifdef MDCT_FUSE_FOLD_AND_ROTATE
-   /* Only the bit-reversal remains after the fused folding and rotation. */
    for (i=0;i<N4;i++)
    {
       int index = st->bitrev[i];
@@ -274,7 +446,8 @@ void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scal
 #endif
    }
 
-#endif
+#endif /* MDCT_FUSE_FOLD_AND_ROTATE */
+#endif /* MDCT_SIMD */
 
    /* N/4 complex FFT, does not downscale anymore */
 #if defined(ENABLE_PFA)
@@ -290,8 +463,28 @@ void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scal
       kiss_fft_scalar * OPUS_RESTRICT yp1 = out;
       kiss_fft_scalar * OPUS_RESTRICT yp2 = out+stride*(N2-1);
       const kiss_twiddle_scalar *t = &trig[0];
-      /* Temp pointers to make it really clear to the compiler what we're doing */
-      for(i=0;i<N4;i++)
+      int end = N4;
+      i = 0;
+#ifdef MDCT_SIMD
+      if (stride == 1)
+      {
+         /* Process both ends so even and odd coefficients can be stored
+            together. The middle pairs, if any, use the scalar loop. */
+         for (; i+4 <= end-4; i+=4)
+         {
+            mdct_vec4 lo_even, lo_odd, hi_even, hi_odd;
+            end -= 4;
+            mdct_post_rotate4(f2+i, trig+2*i, &lo_even, &lo_odd);
+            mdct_post_rotate4(f2+end, trig+2*end, &hi_even, &hi_odd);
+            mdct_store_pairs4(yp1, lo_even, mdct_reverse4(hi_odd));
+            mdct_store_pairs4(yp2-7, hi_even, mdct_reverse4(lo_odd));
+            yp1 += 8;
+            yp2 -= 8;
+         }
+         fp += i;
+      }
+#endif
+      for(;i<end;i++)
       {
          kiss_fft_scalar yr, yi;
          kiss_fft_scalar t0, t1;
@@ -313,6 +506,7 @@ void clt_mdct_forward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scal
    }
    RESTORE_STACK;
 }
+#undef MDCT_STORE_FOLDED
 #endif /* OVERRIDE_clt_mdct_forward */
 
 #ifndef OVERRIDE_clt_mdct_backward
